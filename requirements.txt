@@ -1,0 +1,7 @@
+# myAISky - 백엔드 의존성
+# 로컬 Python 3.6 환경 기준으로 호환 버전을 고정했습니다.
+# Python 3.8+ 환경이라면 fastapi/uvicorn/pydantic 최신 버전으로 올려도 됩니다.
+fastapi==0.67.0
+uvicorn==0.15.0
+pydantic==1.8.2
+requests
