@@ -1,156 +1,4 @@
-"""
-myAISky - AI Weather & Agent Monitoring Dashboard (1교시 백엔드)
-
-실행 명령어
-    pip install -r requirements.txt
-    python app.py                                   # 로컬 실행 (127.0.0.1:8000)
-    uvicorn app:app --reload --host 127.0.0.1 --port 8000   # 로컬 개발
-    uvicorn app:app --host 0.0.0.0 --port 8000              # 샌드박스/외부 접속
-"""
-import os
-import time
-from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Optional
-
-import requests
-import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-
-BASE_DIR = Path(__file__).resolve().parent
-IMAGES_DIR = BASE_DIR / "images"
-
-# 기본 위치: 서울
-CITY_NAME = "서울"
-LAT, LON = 37.5665, 126.9780
-KMA_NX, KMA_NY = 60, 127  # 기상청 동네예보 격자 좌표 (서울)
-
-# 기상청(data.go.kr) 인증키. 설정하면 기상청 API를, 없으면 키가 필요 없는 Open-Meteo를 사용
-KMA_SERVICE_KEY = os.environ.get("KMA_SERVICE_KEY", "")
-CACHE_SECONDS = 600   # 외부 API 호출 간격 제한 (10분)
-REQUEST_TIMEOUT = 5   # 초
-
-# Open-Meteo WMO 날씨 코드 -> 한글 상태
-WMO_CODES = {
-    0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림",
-    45: "안개", 48: "짙은 안개",
-    51: "약한 이슬비", 53: "이슬비", 55: "강한 이슬비",
-    61: "약한 비", 63: "비", 65: "강한 비",
-    71: "약한 눈", 73: "눈", 75: "강한 눈",
-    80: "소나기", 81: "소나기", 82: "강한 소나기",
-    95: "뇌우", 96: "우박 동반 뇌우", 99: "우박 동반 뇌우",
-}
-
-# 기상청 초단기실황 강수형태(PTY) 코드 -> 한글 상태
-KMA_PTY_CODES = {
-    "0": "강수 없음", "1": "비", "2": "비/눈", "3": "눈",
-    "5": "빗방울", "6": "빗방울/눈날림", "7": "눈날림",
-}
-
-
-class WeatherResponse(BaseModel):
-    city: str
-    temperature: Optional[float]  # 수신 실패 시 None
-    condition: str
-    source: str                   # "open-meteo" | "kma" | "fallback"
-    updated_at: str
-
-
-_cache = {"data": None, "ts": 0.0}
-
-
-def fetch_open_meteo() -> dict:
-    """키 없이 사용할 수 있는 Open-Meteo 현재 날씨 조회."""
-    resp = requests.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params={
-            "latitude": LAT,
-            "longitude": LON,
-            "current_weather": "true",
-            "timezone": "Asia/Seoul",
-        },
-        timeout=REQUEST_TIMEOUT,
-    )
-    resp.raise_for_status()
-    cw = resp.json()["current_weather"]
-    return {
-        "temperature": float(cw["temperature"]),
-        "condition": WMO_CODES.get(int(cw["weathercode"]), "알 수 없음"),
-        "source": "open-meteo",
-    }
-
-
-def fetch_kma() -> dict:
-    """기상청 초단기실황조회 (공공데이터포털). KMA_SERVICE_KEY 환경변수 필요.
-
-    TODO: 키 발급 후 실제 응답 구조(response.body.items.item)와 에러 코드를 검증할 것.
-          발급받은 키가 이미 URL 인코딩된 형태라면 requests가 한 번 더 인코딩하므로
-          인코딩 여부에 맞게 params 처리를 조정할 것.
-    초단기실황은 매시 정시 기준이며 약 40분 뒤부터 조회 가능하므로,
-    40분 이전에는 직전 정시 데이터를 요청한다.
-    """
-    now = datetime.now()
-    base = now - timedelta(hours=1) if now.minute < 40 else now
-    url = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst"
-    params = {
-        "serviceKey": KMA_SERVICE_KEY,
-        "pageNo": 1,
-        "numOfRows": 10,
-        "dataType": "JSON",
-        "base_date": base.strftime("%Y%m%d"),
-        "base_time": base.strftime("%H00"),
-        "nx": KMA_NX,
-        "ny": KMA_NY,
-    }
-    resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
-    resp.raise_for_status()
-    items = resp.json()["response"]["body"]["items"]["item"]
-    values = {item["category"]: item["obsrValue"] for item in items}
-    return {
-        "temperature": float(values["T1H"]),  # 기온
-        "condition": KMA_PTY_CODES.get(values.get("PTY", "0"), "알 수 없음"),
-        "source": "kma",
-    }
-
-
-def get_current_weather(force: bool = False) -> WeatherResponse:
-    """현재 날씨를 반환. 성공 응답만 캐시하고, 실패 시 대시보드가 멈추지 않도록 폴백 응답을 반환."""
-    now_ts = time.time()
-    if not force and _cache["data"] and now_ts - _cache["ts"] < CACHE_SECONDS:
-        return _cache["data"]
-
-    try:
-        raw = fetch_kma() if KMA_SERVICE_KEY else fetch_open_meteo()
-    except Exception as exc:  # 네트워크/응답 오류
-        print("[weather] 외부 API 호출 실패:", exc)
-        raw = {"temperature": None, "condition": "데이터 수신 실패", "source": "fallback"}
-
-    result = WeatherResponse(
-        city=CITY_NAME,
-        updated_at=datetime.now().isoformat(timespec="seconds"),
-        **raw,
-    )
-    if result.source != "fallback":
-        _cache.update(data=result, ts=now_ts)
-    return result
-
-
-app = FastAPI(title="myAISky", version="0.1.0")
-
-# /images/sky.jpg 로 정적 파일 제공 (CSS 배경 경로가 깨지지 않도록 절대 경로 기준으로 마운트)
-app.mount("/images", StaticFiles(directory=str(IMAGES_DIR)), name="images")
-
-
-@app.get("/api/weather", response_model=WeatherResponse)
-def api_weather(refresh: bool = False):
-    """현재 기상 데이터를 JSON으로 반환. refresh=true 이면 캐시를 무시하고 다시 조회."""
-    return get_current_weather(force=refresh)
-
-
-DASHBOARD_HTML = r"""<!doctype html>
+<!doctype html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -310,7 +158,10 @@ DASHBOARD_HTML = r"""<!doctype html>
     white-space: nowrap;
   }
 
-  .current { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  .current { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  .weather-icon { font-size: 56px; line-height: 1; filter: drop-shadow(0 4px 8px rgba(20, 25, 35, 0.18)); }
+  .current-text { display: flex; flex-direction: column; gap: 6px; }
+  .saved-note { font-size: 12px; color: var(--muted); }
   .temp { font-size: 64px; font-weight: 800; color: var(--charcoal); letter-spacing: -2px; line-height: 1; }
   .cond { font-size: 20px; font-weight: 600; color: var(--ink); }
 
@@ -467,8 +318,12 @@ DASHBOARD_HTML = r"""<!doctype html>
           <span class="tag" id="srcTag">source: -</span>
         </div>
         <div class="current">
+          <div class="weather-icon" id="curIcon">🌡️</div>
           <div class="temp" id="curTemp">--</div>
-          <div class="cond" id="curCond">데이터를 불러오는 중…</div>
+          <div class="current-text">
+            <div class="cond" id="curCond">데이터를 불러오는 중…</div>
+            <div class="saved-note" id="savedNote"></div>
+          </div>
         </div>
         <div class="trend-title">온도 트렌드 (동기화 기록)</div>
         <div class="trend" id="trend"></div>
@@ -564,14 +419,33 @@ DASHBOARD_HTML = r"""<!doctype html>
     });
   }
 
+  const SOURCE_LABEL = {
+    'kma': 'Korea Meteorological Administration (KMA)',
+    'fallback': '데이터 수신 실패'
+  };
+
+  function conditionIcon(cond) {
+    if (!cond) return '🌡️';
+    if (cond.includes('뇌우')) return '⛈️';
+    if (cond.includes('눈')) return '🌨️';
+    if (cond.includes('비') || cond.includes('빗방울') || cond.includes('소나기')) return '🌧️';
+    if (cond.includes('안개')) return '🌫️';
+    if (cond.includes('흐림')) return '☁️';
+    if (cond.includes('구름')) return '⛅';
+    if (cond.includes('맑음')) return '☀️';
+    return '🌡️';
+  }
+
   function renderWeather(data) {
     const hasTemp = data.temperature !== null && data.temperature !== undefined;
     const tempText = hasTemp ? data.temperature.toFixed(1) + '°C' : '--';
     $('curTemp').textContent = hasTemp ? data.temperature.toFixed(1) : '--';
     $('curCond').textContent = data.condition;
+    $('curIcon').textContent = conditionIcon(data.condition);
     $('statTemp').textContent = tempText;
     $('statCond').textContent = data.condition;
-    $('srcTag').textContent = 'source: ' + data.source;
+    $('srcTag').textContent = SOURCE_LABEL[data.source] || data.source;
+    $('savedNote').textContent = data.log_id ? 'DB 저장 완료 · 기록 #' + data.log_id : '';
     $('cityName').textContent = data.city + ' · 현재 관측';
     $('statSync').textContent = nowStr();
     if (hasTemp) {
@@ -593,7 +467,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       if (data.source === 'fallback') {
         addLog('warn', '외부 날씨 API 응답 실패 - 기온 정보 없음');
       } else {
-        addLog('info', data.city + ' 기온 ' + data.temperature.toFixed(1) + '°C · ' + data.condition + ' (' + data.source + ')');
+        addLog('info', data.city + ' 기온 ' + data.temperature.toFixed(1) + '°C · ' + data.condition + ' (' + (SOURCE_LABEL[data.source] || data.source) + ')');
       }
       return true;
     } catch (e) {
@@ -624,7 +498,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       '- 지역: ' + d.city,
       '- 현재 기온: ' + (d.temperature === null ? '정보 없음' : d.temperature.toFixed(1) + '°C'),
       '- 날씨 상태: ' + d.condition,
-      '- 데이터 출처: ' + d.source + ' (업데이트 ' + d.updated_at + ')',
+      '- 데이터 출처: ' + (SOURCE_LABEL[d.source] || d.source) + ' (업데이트 ' + d.updated_at + ')',
       '- 기록된 온도 샘플: ' + temps.length + '건' +
         (temps.length ? ' (최저 ' + Math.min.apply(null, temps).toFixed(1) + '°C / 최고 ' + Math.max.apply(null, temps).toFixed(1) + '°C)' : ''),
       '- 에이전트 로그 누적: ' + state.logs + '건'
@@ -643,33 +517,3 @@ DASHBOARD_HTML = r"""<!doctype html>
 </script>
 </body>
 </html>
-"""
-
-
-@app.get("/", response_class=HTMLResponse)
-def dashboard():
-    """메인 대시보드 HTML 반환."""
-    return DASHBOARD_HTML
-
-
-def print_run_guide() -> None:
-    print("=" * 60)
-    print(" myAISky 서버 실행 안내")
-    print("=" * 60)
-    print(" 1) 의존성 설치")
-    print("    pip install -r requirements.txt")
-    print()
-    print(" 2) 로컬 실행 (개발 모드, 코드 변경 자동 반영)")
-    print("    uvicorn app:app --reload --host 127.0.0.1 --port 8000")
-    print()
-    print(" 3) 샌드박스/외부 접속 실행")
-    print("    uvicorn app:app --host 0.0.0.0 --port 8000")
-    print()
-    print(" 접속 주소: http://127.0.0.1:8000/   (API: /api/weather)")
-    print(" 기상청 API 사용 시: 환경변수 KMA_SERVICE_KEY 설정")
-    print("=" * 60)
-
-
-if __name__ == "__main__":
-    print_run_guide()
-    uvicorn.run(app, host="127.0.0.1", port=8000)
